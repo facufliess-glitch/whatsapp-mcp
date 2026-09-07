@@ -2255,6 +2255,27 @@ func extractDirectPathFromURL(url string) string {
 	return "/" + parts[1]
 }
 
+// Current QR pairing code, if the bridge is mid-pairing. Empty string means
+// "not pending" (either never started pairing, or already connected). Set
+// from the QR event loop in main(), read from the /api/qr handler below —
+// those run on different goroutines, hence the mutex.
+var (
+	currentQRMu   sync.Mutex
+	currentQRCode string
+)
+
+func setCurrentQR(code string) {
+	currentQRMu.Lock()
+	currentQRCode = code
+	currentQRMu.Unlock()
+}
+
+func getCurrentQR() string {
+	currentQRMu.Lock()
+	defer currentQRMu.Unlock()
+	return currentQRCode
+}
+
 // Start a REST API server to expose the WhatsApp client functionality.
 //
 // Auth: every handler is wrapped in withAuth, which enforces both a
@@ -2287,6 +2308,27 @@ func newRESTMux(client *whatsmeow.Client, messageStore *MessageStore, port int, 
 			w.WriteHeader(http.StatusServiceUnavailable)
 		}
 		_ = json.NewEncoder(w).Encode(status)
+	}))
+
+	// QR pairing status endpoint — exposes the current QR payload while the
+	// bridge is mid-pairing (device logged out, or first-ever run), so a
+	// caller can render it as a scannable image instead of reading it off
+	// this process's stdout/journalctl. `code` is the raw QR payload string,
+	// the same value fed to qrterminal for the ASCII rendering — feed it to
+	// any QR-image generator on the caller's side.
+	mux.HandleFunc("/api/qr", auth(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		code := getCurrentQR()
+		resp := map[string]interface{}{
+			"connected": client.IsConnected(),
+			"pending":   code != "",
+		}
+		if code != "" {
+			resp["code"] = code
+		} else {
+			resp["code"] = nil
+		}
+		_ = json.NewEncoder(w).Encode(resp)
 	}))
 
 	// Handler for sending messages
@@ -2838,6 +2880,25 @@ func main() {
 		printTokenBanner(bridgeToken, port)
 	}
 
+	// Resolve the allow-listed roots that media_path values in /api/send must
+	// live under. See media_path.go for the rationale. Pure config parsing,
+	// same as port/token above — safe to do before connecting.
+	allowedMediaRoots, mrErr := resolveMediaRoots()
+	if mrErr != nil {
+		logger.Errorf("Failed to resolve media roots: %v", mrErr)
+		return
+	}
+	logger.Infof("Allowed media roots: %v", allowedMediaRoots)
+
+	// Start the REST server BEFORE attempting to connect/pair, not after —
+	// startRESTServer already runs its listener in its own goroutine, so this
+	// doesn't block. Starting it early means /api/health and /api/qr are
+	// reachable during the whole QR-pairing window too, not just once
+	// connected — an external caller (Costos Obras' bot, polling this bridge
+	// on behalf of its web app) needs exactly that window to show the QR
+	// somewhere other than this terminal's stdout.
+	startRESTServer(client, messageStore, port, bridgeToken, allowedMediaRoots)
+
 	// Channel to signal reconnection needs
 	reconnectChan := make(chan bool, 1)
 
@@ -3020,6 +3081,11 @@ func main() {
 			qrCodeShown := false
 			for evt := range qrChan {
 				if evt.Event == "code" {
+					// Kept for /api/qr regardless of qrCodeShown below — the
+					// QR rotates roughly every 20-60s while waiting, and an
+					// external poller needs the freshest one even though we
+					// only print the terminal QR once.
+					setCurrentQR(evt.Code)
 					if !qrCodeShown {
 						fmt.Println("\nScan this QR code with your WhatsApp app:")
 						qrterminal.GenerateHalfBlock(evt.Code, qrterminal.L, os.Stdout)
@@ -3027,9 +3093,11 @@ func main() {
 						qrCodeShown = true
 					}
 				} else if evt.Event == "success" {
+					setCurrentQR("")
 					connected <- true
 					break
 				} else if evt.Event == "timeout" {
+					setCurrentQR("")
 					logger.Warnf("QR code timed out")
 					break
 				}
@@ -3077,19 +3145,8 @@ connectionSuccess:
 
 	fmt.Println("\n✓ Connected to WhatsApp! Type 'help' for commands.")
 
-	// port and bridgeToken were already resolved above, before the connect/
-	// pairing loop, so the setup banner could print immediately.
-
-	// Resolve the allow-listed roots that media_path values in /api/send must
-	// live under. See media_path.go for the rationale.
-	allowedMediaRoots, mrErr := resolveMediaRoots()
-	if mrErr != nil {
-		logger.Errorf("Failed to resolve media roots: %v", mrErr)
-		return
-	}
-	logger.Infof("Allowed media roots: %v", allowedMediaRoots)
-
-	startRESTServer(client, messageStore, port, bridgeToken, allowedMediaRoots)
+	// port, bridgeToken, allowedMediaRoots, and the REST server itself were
+	// already resolved/started above, before the connect/pairing loop.
 
 	// Create a channel to keep the main goroutine alive
 	exitChan := make(chan os.Signal, 1)
