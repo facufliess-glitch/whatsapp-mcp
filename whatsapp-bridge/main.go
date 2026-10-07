@@ -122,6 +122,7 @@ func NewMessageStore() (*MessageStore, error) {
 			id TEXT,
 			chat_jid TEXT,
 			sender TEXT,
+			sender_jid TEXT,
 			content TEXT,
 			timestamp TIMESTAMP,
 			is_from_me BOOLEAN,
@@ -213,6 +214,27 @@ func ensureMessageStoreSchema(db *sql.DB) error {
 	}
 	if err := ensureColumn(db, "messages", "quoted_message_id", "TEXT"); err != nil {
 		return fmt.Errorf("failed to ensure messages.quoted_message_id column: %w", err)
+	}
+	// messages.sender_jid — the sender's FULL JID, server included.
+	//
+	// `sender` keeps the bare user part it always had: it is a lookup key all
+	// over this file and in every consumer, and changing it would be a breaking
+	// change for no gain. This column is additive and sits beside it, holding
+	// the one piece of information `sender` throws away.
+	//
+	// That missing server is not a detail. WhatsApp renders a reply only when
+	// ContextInfo.Participant is a full JID, and a bare user part is accepted,
+	// encrypted, delivered — and then shown as an ordinary message, silently.
+	// Reconstructing the server after the fact is guesswork: a phone user part
+	// and a LID user part are both decimal and their lengths overlap. The fix
+	// is to stop discarding it.
+	//
+	// Nullable, and null means "written before this column existed". There is
+	// no backfill: the server cannot be inferred from a row that never had it,
+	// and inventing one would attribute a quote to somebody who may not have
+	// written the message.
+	if err := ensureColumn(db, "messages", "sender_jid", "TEXT"); err != nil {
+		return fmt.Errorf("failed to ensure messages.sender_jid column: %w", err)
 	}
 	return nil
 }
@@ -809,7 +831,13 @@ func (store *MessageStore) MaxMessageTimestamp(chatJID string, ids []string) (ti
 }
 
 // Store a message in the database
-func (store *MessageStore) StoreMessage(id, chatJID, sender, content string, timestamp time.Time, isFromMe bool,
+// StoreMessage persists one message.
+//
+// `senderJID` is the sender's full JID — the same value `sender` is derived
+// from, before its server was dropped. It rides along in the INSERT that was
+// already happening: no extra statement, no extra round trip. Empty becomes SQL
+// NULL, which is what a caller that genuinely has no resolved JID should store.
+func (store *MessageStore) StoreMessage(id, chatJID, sender, senderJID, content string, timestamp time.Time, isFromMe bool,
 	mediaType, filename, url string, mediaKey, fileSHA256, fileEncSHA256 []byte, fileLength uint64,
 	quotedMessageId string) error {
 	// Only store if there's actual content or media
@@ -827,12 +855,21 @@ func (store *MessageStore) StoreMessage(id, chatJID, sender, content string, tim
 		qmid = quotedMessageId
 	}
 
+	// Same treatment, same reason: NULL rather than "" so a row that never had
+	// a resolved JID is distinguishable from one that has an empty one, and so
+	// the ON CONFLICT merge below cannot clobber a stored JID with nothing.
+	var sjid interface{}
+	if senderJID != "" {
+		sjid = senderJID
+	}
+
 	_, err := store.db.Exec(
 		`INSERT INTO messages
-		(id, chat_jid, sender, content, timestamp, is_from_me, media_type, filename, url, media_key, file_sha256, file_enc_sha256, file_length, quoted_message_id)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		(id, chat_jid, sender, sender_jid, content, timestamp, is_from_me, media_type, filename, url, media_key, file_sha256, file_enc_sha256, file_length, quoted_message_id)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id, chat_jid) DO UPDATE SET
 			sender = excluded.sender,
+			sender_jid = COALESCE(excluded.sender_jid, messages.sender_jid),
 			content = excluded.content,
 			timestamp = excluded.timestamp,
 			is_from_me = excluded.is_from_me,
@@ -844,7 +881,7 @@ func (store *MessageStore) StoreMessage(id, chatJID, sender, content string, tim
 			file_enc_sha256 = excluded.file_enc_sha256,
 			file_length = excluded.file_length,
 			quoted_message_id = COALESCE(excluded.quoted_message_id, messages.quoted_message_id)`,
-		id, chatJID, sender, content, timestamp, isFromMe, mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength, qmid,
+		id, chatJID, sender, sjid, content, timestamp, isFromMe, mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength, qmid,
 	)
 	return err
 }
@@ -1073,6 +1110,25 @@ type SendMessageRequest struct {
 	Message         string `json:"message"`
 	MediaPath       string `json:"media_path,omitempty"`
 	QuotedMessageID string `json:"quoted_message_id,omitempty"`
+	// QuotedSenderJID identifies the AUTHOR of the quoted message. Required
+	// whenever QuotedMessageID is set.
+	//
+	// Accepted forms, all of them equally valid:
+	//   - a full phone JID        "5491122334455@s.whatsapp.net"
+	//   - a full LID             "123456789012345@lid"
+	//   - a bare user part       "5491122334455"
+	//
+	// The bare form is accepted on purpose, because it is what this bridge
+	// itself hands out: messages.sender stores the user part with no server
+	// (see bareSenderUser). A contract that demanded a full JID could not be
+	// satisfied from the bridge's own mirror, which is exactly how quoted
+	// replies came to be delivered without ever rendering as replies.
+	//
+	// A bare value is resolved against the LID store, the chat's addressing
+	// form and this account's own identity — never guessed from the digits. If
+	// it cannot be resolved the request is rejected with 400 and nothing is
+	// sent, rather than delivering a quote WhatsApp will silently drop. See
+	// resolveQuotedParticipant.
 	QuotedSenderJID string `json:"quoted_sender_jid,omitempty"`
 	QuotedContent   string `json:"quoted_content,omitempty"`
 	// Mentions lists users to @-mention (phone numbers or JIDs). The message
@@ -1306,6 +1362,184 @@ func resolveRecipientJID(client *whatsmeow.Client, recipient string) (types.JID,
 	return recipientJID, nil
 }
 
+// resolvedParticipant is a ContextInfo.Participant value that has already been
+// through resolveQuotedParticipant.
+//
+// It is a distinct type on purpose, and that is the whole point of it. The bug
+// this type exists to prevent was not a missing check: it was that
+// `quoted_sender_jid` travelled from the HTTP body all the way into
+// ContextInfo.Participant as a plain string, so nothing could tell a resolved
+// JID apart from whatever the caller happened to send. With a named type,
+// handing sendWhatsAppMessage a raw request field does not compile.
+type resolvedParticipant struct {
+	// Empty means "no quote on this message". Never a half-resolved value: the
+	// resolver either returns a full JID string or an error.
+	jid string
+}
+
+// String returns the JID to put in ContextInfo.Participant, or "" when there is
+// no quote.
+func (p resolvedParticipant) String() string { return p.jid }
+
+// noParticipant is the zero value, for sends that carry no quote.
+var noParticipant = resolvedParticipant{}
+
+// errQuotedParticipantUnresolvable is returned when the quoted sender cannot be
+// resolved to a JID that WhatsApp will accept. The send is rejected rather than
+// delivered with a quote WhatsApp will silently drop.
+var errQuotedParticipantUnresolvable = errors.New("quoted_sender_jid could not be resolved to a WhatsApp JID")
+
+// resolveQuotedParticipant maps the quoted_sender_jid field of /api/send to the
+// JID string WhatsApp expects in ContextInfo.Participant.
+//
+// # Why this is needed at all
+//
+// WhatsApp renders a message as a reply only when ContextInfo.Participant is a
+// full JID identifying the author of the quoted message. A bare user part is
+// accepted by the API, encrypted, delivered — and then shown as an ordinary
+// message, with no error anywhere. The quote is lost silently.
+//
+// And a bare user part is exactly what callers have to work with, because it is
+// what this bridge stores: handleMessage writes `resolvedSender.User` into
+// messages.sender (see the comment on bareSenderUser). So every caller that
+// reads the sender back out of the bridge's own mirror — which is the only
+// place it is exposed — had no way to satisfy the old contract. The endpoint
+// documented "full JID" while the bridge handed out something else.
+//
+// # Why a bare value is NOT simply a phone number
+//
+// It usually is, but not always, and the difference is not cosmetic: a LID user
+// part addressed as a phone JID names nobody. messages.sender holds a LID user
+// part whenever resolveUserJID cannot map the peer's LID to a phone — no
+// SenderAlt on the event and no entry in the LID store. That path is deliberate
+// and fixed by a test (TestHandleMessage_LIDWithoutMapping_SenderFallsBackToLID),
+// so guessing "phone" would produce a dead quote for precisely the contacts the
+// bridge already knows it could not identify.
+//
+// # The order of evidence
+//
+// Each step below decides only when something in the data model actually says
+// so. Nothing is inferred from the shape of the digits: LID user parts and
+// phone numbers are both decimal and their lengths overlap, so any length or
+// prefix rule would be a guess wearing a uniform.
+//
+//  1. An explicit server in the input wins. The caller said which form it is.
+//  2. The LID store maps the value as a LID (GetPNForLID hits) — it is a LID.
+//  3. The LID store maps it as a phone (GetLIDForPN hits) — it is a phone.
+//  4. Both hit: two different people could own this value. Ambiguous, so it
+//     fails instead of picking one.
+//  5. The chat is a one-to-one chat. Its own JID carries the addressing form of
+//     the conversation, and in a DM the only other author is the chat's peer.
+//  6. The value is this account's own user part.
+//  7. Nothing above applied — a group chat whose participant this bridge cannot
+//     name. It fails closed. See the note on that case below.
+//
+// # Step 7, and why it is an error rather than a guess
+//
+// A group chat JID (@g.us) says nothing about how its participants are
+// addressed, so with no mapping and no self-match there is no local evidence
+// left. The honest options are to error or to drop the quote, and dropping it
+// silently is the behaviour that produced this bug. Erroring makes the gap
+// visible to the caller, which is the only way it gets fixed rather than
+// rediscovered.
+//
+// Resolving step 7 for real needs data this bridge does not keep: either the
+// group's participant list from the server (a network round trip inside the
+// send path) or the sender's server stored alongside messages.sender (a schema
+// change). Both are out of scope here and neither is needed for the common
+// case, where whatsmeow's LID store already answers step 2 or 3.
+func resolveQuotedParticipant(client *whatsmeow.Client, raw string, chatJID types.JID) (resolvedParticipant, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return noParticipant, fmt.Errorf("%w: value is empty, but quoted_message_id was set", errQuotedParticipantUnresolvable)
+	}
+
+	// 1. The caller named the form explicitly.
+	if strings.ContainsRune(raw, '@') {
+		parsed, err := types.ParseJID(raw)
+		if err != nil {
+			return noParticipant, fmt.Errorf("%w: %q is not a JID: %v", errQuotedParticipantUnresolvable, raw, err)
+		}
+		parsed = parsed.ToNonAD()
+		if parsed.User == "" {
+			return noParticipant, fmt.Errorf("%w: %q has no user part", errQuotedParticipantUnresolvable, raw)
+		}
+		// Only the two user-addressing servers can author a message. A group or
+		// broadcast JID here means the caller passed the chat instead of the
+		// author, and a quote attributed to a group renders as nothing.
+		if parsed.Server != types.DefaultUserServer && parsed.Server != types.HiddenUserServer {
+			return noParticipant, fmt.Errorf("%w: %q is not a user JID (server %q)", errQuotedParticipantUnresolvable, raw, parsed.Server)
+		}
+		return resolvedParticipant{jid: parsed.String()}, nil
+	}
+
+	if !isPlausibleUserPart(raw) {
+		return noParticipant, fmt.Errorf("%w: %q is neither a JID nor a user part", errQuotedParticipantUnresolvable, raw)
+	}
+
+	asPhone := types.JID{User: raw, Server: types.DefaultUserServer}
+	asLID := types.JID{User: raw, Server: types.HiddenUserServer}
+
+	// 2-4. What the LID store can demonstrate, in both directions.
+	var mapsAsLID, mapsAsPhone bool
+	if client != nil && client.Store != nil && client.Store.LIDs != nil {
+		ctx := context.Background()
+		if pn, err := client.Store.LIDs.GetPNForLID(ctx, asLID); err == nil && !pn.IsEmpty() {
+			mapsAsLID = true
+		}
+		if lid, err := client.Store.LIDs.GetLIDForPN(ctx, asPhone); err == nil && !lid.IsEmpty() {
+			mapsAsPhone = true
+		}
+	}
+	switch {
+	case mapsAsLID && mapsAsPhone:
+		// Deliberately not a preference. The value names one person as a LID and
+		// a different one as a phone; sending either would attribute the quote
+		// to somebody who may not have written it.
+		return noParticipant, fmt.Errorf("%w: %q maps both as a LID and as a phone number", errQuotedParticipantUnresolvable, raw)
+	case mapsAsLID:
+		return resolvedParticipant{jid: asLID.String()}, nil
+	case mapsAsPhone:
+		return resolvedParticipant{jid: asPhone.String()}, nil
+	}
+
+	// 5. A one-to-one chat carries its own addressing form, and its only other
+	//    author is the peer. Groups fall through: @g.us says nothing.
+	switch chatJID.Server {
+	case types.HiddenUserServer:
+		return resolvedParticipant{jid: asLID.String()}, nil
+	case types.DefaultUserServer:
+		return resolvedParticipant{jid: asPhone.String()}, nil
+	}
+
+	// 6. Our own messages, which the bridge stores under this account's phone
+	//    user part (see senderAltForMessage).
+	if client != nil && client.Store != nil && client.Store.ID != nil && client.Store.ID.ToNonAD().User == raw {
+		return resolvedParticipant{jid: asPhone.String()}, nil
+	}
+
+	// 7. No local evidence. Fail closed.
+	return noParticipant, fmt.Errorf(
+		"%w: %q is a bare user part in group chat %q and this bridge has no mapping for it, so its addressing form (phone or LID) cannot be determined",
+		errQuotedParticipantUnresolvable, raw, chatJID.String())
+}
+
+// isPlausibleUserPart reports whether s could be the user part of a WhatsApp
+// user JID. Both phone numbers and LIDs are decimal, so this rejects obvious
+// garbage ("nafta", "", "12-34") and nothing else — it deliberately does not
+// try to tell the two apart, which is what resolveQuotedParticipant is for.
+func isPlausibleUserPart(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 // resolveMentionJIDs maps mention entries (phone numbers or JIDs) to the JID
 // strings WhatsApp expects in ContextInfo.MentionedJID. Phone-number entries
 // contribute both the phone JID and, when known, its LID form so the mention
@@ -1335,7 +1569,59 @@ func resolveMentionJIDs(client *whatsmeow.Client, mentions []string) []string {
 }
 
 // Function to send a WhatsApp message
-func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, recipient string, message string, mediaPath string, quotedMsgID string, quotedSenderJID string, quotedContent string, mentions []string) (bool, string) {
+// applyOutboundText fills in the text part of an outbound message: a plain
+// Conversation, or an ExtendedTextMessage carrying ContextInfo when the message
+// quotes something, mentions somebody, or both.
+//
+// Extracted from sendWhatsAppMessage so the object that goes to WhatsApp can be
+// asserted in a test. It used to be inline, which meant the only way to reach it
+// was through a connected client — so the quote was verified by reading the HTTP
+// body and never by looking at what the body turned into. That is how a
+// Participant that WhatsApp rejects shipped with tests passing.
+//
+// Pure: no client, no store, no network.
+func applyOutboundText(
+	msg *waProto.Message,
+	text string,
+	quotedMsgID string,
+	quotedParticipant resolvedParticipant,
+	quotedContent string,
+	mentionedJIDs []string,
+) {
+	if quotedMsgID == "" && len(mentionedJIDs) == 0 {
+		msg.Conversation = proto.String(text)
+		return
+	}
+
+	// Quoted reply and/or mentions: use ExtendedTextMessage so we can attach
+	// ContextInfo. Only text quoting is supported; quoting media messages is not
+	// exposed because the quoted preview on the recipient's device requires the
+	// original media's key/URL, which is not available to the API caller.
+	//
+	// The quote and the mentions share ONE ContextInfo and must not clobber each
+	// other: a reply that also tags somebody has to keep both.
+	ctx := &waProto.ContextInfo{}
+	if quotedMsgID != "" {
+		ctx.StanzaID = proto.String(quotedMsgID)
+		// The ONLY assignment to ContextInfo.Participant in the send path, and
+		// it can only take a resolved value. See resolvedParticipant.
+		ctx.Participant = proto.String(quotedParticipant.String())
+		ctx.QuotedMessage = &waProto.Message{Conversation: proto.String(quotedContent)}
+	}
+	ctx.MentionedJID = mentionedJIDs
+	msg.ExtendedTextMessage = &waProto.ExtendedTextMessage{
+		Text:        proto.String(text),
+		ContextInfo: ctx,
+	}
+}
+
+// sendWhatsAppMessage sends a message, optionally as a quoted reply.
+//
+// The quoted participant arrives as a resolvedParticipant and not as a string,
+// so the JID that ends up in ContextInfo.Participant can only have come from
+// resolveQuotedParticipant. Passing the request field straight through — the
+// bug this signature exists to make impossible — does not compile.
+func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, recipient string, message string, mediaPath string, quotedMsgID string, quotedParticipant resolvedParticipant, quotedContent string, mentions []string) (bool, string) {
 	if !client.IsConnected() {
 		return false, "Not connected to WhatsApp"
 	}
@@ -1456,25 +1742,8 @@ func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, r
 				FileLength:    &resp.FileLength,
 			}
 		}
-	} else if quotedMsgID != "" || len(mentionedJIDs) > 0 {
-		// Quoted reply and/or mentions: use ExtendedTextMessage so we can
-		// attach ContextInfo. Only text quoting is supported; quoting media
-		// messages is not exposed because the quoted preview on the
-		// recipient's device requires the original media's key/URL, which is
-		// not available to the API caller.
-		ctx := &waProto.ContextInfo{}
-		if quotedMsgID != "" {
-			ctx.StanzaID = proto.String(quotedMsgID)
-			ctx.Participant = proto.String(quotedSenderJID)
-			ctx.QuotedMessage = &waProto.Message{Conversation: proto.String(quotedContent)}
-		}
-		ctx.MentionedJID = mentionedJIDs
-		msg.ExtendedTextMessage = &waProto.ExtendedTextMessage{
-			Text:        proto.String(message),
-			ContextInfo: ctx,
-		}
 	} else {
-		msg.Conversation = proto.String(message)
+		applyOutboundText(msg, message, quotedMsgID, quotedParticipant, quotedContent, mentionedJIDs)
 	}
 
 	// Mentions in media captions live on the media message's own ContextInfo.
@@ -1519,7 +1788,11 @@ func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, r
 		// fragment the chat under a separate jid.
 		persistJID := resolveUserJID(client, storageJID, types.EmptyJID)
 		chatJID := persistJID.String()
-		senderUser := client.Store.ID.User
+		// The full JID of this account, and the bare user part derived from it.
+		// Both are stored: `sender` keeps its historical shape, `sender_jid`
+		// keeps the server that makes it usable as a quote attribution.
+		selfJID := client.Store.ID.ToNonAD()
+		senderUser := selfJID.User
 		timestamp := resp.Timestamp
 		if timestamp.IsZero() {
 			timestamp = time.Now()
@@ -1548,7 +1821,7 @@ func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, r
 			fmt.Printf("Warning: failed to store outbound chat metadata: %v\n", chatErr)
 		}
 		if storeErr := messageStore.StoreMessage(
-			resp.ID, chatJID, senderUser, message, timestamp, true,
+			resp.ID, chatJID, senderUser, selfJID.String(), message, timestamp, true,
 			mediaType, filename, "", nil, nil, nil, 0, quotedMsgID,
 		); storeErr != nil {
 			fmt.Printf("Warning: failed to persist outbound message: %v\n", storeErr)
@@ -1827,6 +2100,11 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 	// the LID store has a mapping.
 	resolvedSender := resolveUserJID(client, msg.Info.Sender, senderAltForMessage(client, msg.Info))
 	sender := resolvedSender.User
+	// The SAME resolution, kept whole. `sender` is the user part this file has
+	// always stored and every consumer keys on; `senderJID` is that identity
+	// with its server still attached — phone or LID, exactly as resolved here.
+	// Nothing downstream has to guess which one it was.
+	senderJID := resolvedSender.String()
 
 	// Get appropriate chat name (pass resolved JID so contact lookup works)
 	name := GetChatName(client, messageStore, resolvedChat, chatJID, nil, sender, logger)
@@ -1885,7 +2163,7 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 		if reactedToID != "" {
 			emoji := reaction.GetText()
 			if err := messageStore.StoreMessage(
-				msg.Info.ID, chatJID, sender, emoji,
+				msg.Info.ID, chatJID, sender, senderJID, emoji,
 				msgTimestamp, msg.Info.IsFromMe,
 				"reaction", reactedToID, "", nil, nil, nil, 0, "",
 			); err != nil {
@@ -1921,6 +2199,7 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 		msg.Info.ID,
 		chatJID,
 		sender,
+		senderJID,
 		content,
 		msgTimestamp,
 		msg.Info.IsFromMe,
@@ -2377,13 +2656,41 @@ func newRESTMux(client *whatsmeow.Client, messageStore *MessageStore, port int, 
 			resolvedMediaPath = canonical
 		}
 
+		// Resolve the quoted author to a real JID BEFORE sending. A quote whose
+		// Participant is not a full JID is delivered and then silently not
+		// rendered, so this has to be a rejection and not a best effort: the
+		// caller gets told, instead of believing it sent a reply.
+		//
+		// It also runs before any media upload, so a rejected quote never costs
+		// a round trip to WhatsApp's media servers.
+		quotedParticipant := noParticipant
+		if req.QuotedMessageID != "" {
+			chatJID, cjErr := types.ParseJID(req.Recipient)
+			if cjErr != nil {
+				// A bare phone recipient is a one-to-one chat.
+				chatJID = types.JID{User: req.Recipient, Server: types.DefaultUserServer}
+			}
+			resolved, qpErr := resolveQuotedParticipant(client, req.QuotedSenderJID, chatJID)
+			if qpErr != nil {
+				fmt.Printf("← /api/send rejected: %v\n", qpErr)
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(SendMessageResponse{
+					Success: false,
+					Message: qpErr.Error(),
+				})
+				return
+			}
+			quotedParticipant = resolved
+		}
+
 		// Avoid logging req.Message verbatim — it's user content and may
 		// contain secrets the user pasted into a chat.
 		fmt.Printf("→ /api/send recipient=%q message_len=%d has_media=%v\n",
 			req.Recipient, len(req.Message), resolvedMediaPath != "")
 
 		// Send the message
-		success, message := sendWhatsAppMessage(client, messageStore, req.Recipient, req.Message, resolvedMediaPath, req.QuotedMessageID, req.QuotedSenderJID, req.QuotedContent, req.Mentions)
+		success, message := sendWhatsAppMessage(client, messageStore, req.Recipient, req.Message, resolvedMediaPath, req.QuotedMessageID, quotedParticipant, req.QuotedContent, req.Mentions)
 		fmt.Printf("← /api/send success=%v status=%q\n", success, message)
 		// Set response headers
 		w.Header().Set("Content-Type", "application/json")
@@ -3492,6 +3799,7 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 				// so any LID-based participant is resolved through the
 				// whatsmeow LID store (populated during live message handling).
 				var sender string
+				var senderJID string
 				isFromMe := false
 				if msg.Message.Key != nil {
 					if msg.Message.Key.FromMe != nil {
@@ -3514,9 +3822,12 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 					if isFromMe && client.Store.ID != nil {
 						alt = client.Store.ID.ToNonAD()
 					}
-					sender = resolveUserJID(client, rawSender, alt).User
+					resolved := resolveUserJID(client, rawSender, alt)
+					sender = resolved.User
+					senderJID = resolved.String()
 				} else {
 					sender = jid.User
+					senderJID = jid.String()
 				}
 
 				// Store message
@@ -3536,6 +3847,7 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 					msgID,
 					chatJID,
 					sender,
+					senderJID,
 					content,
 					msgTimestamp,
 					isFromMe,

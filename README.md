@@ -189,7 +189,7 @@ Send a text message to a contact or group, optionally as a quoted reply.
 - `recipient` (required): Phone number or group JID
 - `message` (required): Text content to send
 - `quoted_message_id` (optional): ID of the message to reply to. When provided, the sent message appears as a quoted reply in WhatsApp.
-- `quoted_sender_jid` (optional): Full JID of the author of the quoted message. Required for group replies so WhatsApp renders the correct attribution header.
+- `quoted_sender_jid` (required when `quoted_message_id` is set): the author of the quoted message. Accepts a full phone JID (`5491122334455@s.whatsapp.net`), a full LID (`123456789012345@lid`) or a bare user part (`5491122334455`) — the last one because that is the form the bridge's own `messages.sender` column stores. Bare values are resolved against the LID store, the chat's addressing form and this account's identity; when the form cannot be determined the request is rejected with `400` and nothing is sent, instead of delivering a message whose quote WhatsApp silently drops.
 - `quoted_content` (optional): Text content of the quoted message, used for the reply preview. Only plain text is supported.
 - `mentions` (optional): List of users to @-mention, as phone numbers with country code (e.g. `["12025551234"]`) or JIDs. For each entry the message text must contain a matching `@<number>` token (e.g. `"thanks @12025551234!"`), which recipients' devices render as a highlighted, tappable mention that also notifies the user. Only meaningful in group chats.
 

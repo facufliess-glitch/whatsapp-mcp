@@ -95,6 +95,7 @@ func newTestMessageStore(t *testing.T) *MessageStore {
 			id TEXT,
 			chat_jid TEXT,
 			sender TEXT,
+			sender_jid TEXT,
 			content TEXT,
 			timestamp TIMESTAMP,
 			is_from_me BOOLEAN,
@@ -2719,7 +2720,7 @@ func TestExtractMentionedJIDs_ExtendedText(t *testing.T) {
 func TestGetMessageIsFromMe(t *testing.T) {
 	store := newTestMessageStore(t)
 	chatJID := "15551234567@s.whatsapp.net"
-	if err := store.StoreMessage("outbound", chatJID, "15550000000", "[🤖] response", time.Now(), true, "", "", "", nil, nil, nil, 0, ""); err != nil {
+	if err := store.StoreMessage("outbound", chatJID, "15550000000", "15550000000@s.whatsapp.net", "[🤖] response", time.Now(), true, "", "", "", nil, nil, nil, 0, ""); err != nil {
 		t.Fatalf("store outbound message: %v", err)
 	}
 
