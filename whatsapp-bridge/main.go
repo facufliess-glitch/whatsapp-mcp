@@ -1098,10 +1098,30 @@ func extractTextContent(msg *waProto.Message) string {
 	return ""
 }
 
-// SendMessageResponse represents the response for the send message API
+// SendMessageResponse represents the response for the send message API.
+//
+// ID and ChatJID identify, VERBATIM, the message WhatsApp accepted: the id
+// whatsmeow reports for the send, and the chat row the bridge persisted it
+// under. They exist so a caller can later tie an incoming reply back to the
+// exact outgoing message it quotes, which is impossible from the text alone.
+//
+// Both are `omitempty` on purpose, and the absence is meaningful: it means the
+// bridge does NOT know the identity of what it just sent. **Nothing is
+// fabricated, normalized or defaulted** — a caller that gets no id has to treat
+// that delivery as untraceable, never invent one. A failed send never carries
+// them either.
 type SendMessageResponse struct {
 	Success bool   `json:"success"`
 	Message string `json:"message"`
+	ID      string `json:"id,omitempty"`
+	ChatJID string `json:"chat_jid,omitempty"`
+}
+
+// sentMessage is the identity of a message WhatsApp accepted, as the bridge
+// observed it. Empty fields mean "not known", never "none".
+type sentMessage struct {
+	ID      string
+	ChatJID string
 }
 
 // SendMessageRequest represents the request body for the send message API
@@ -1621,9 +1641,9 @@ func applyOutboundText(
 // so the JID that ends up in ContextInfo.Participant can only have come from
 // resolveQuotedParticipant. Passing the request field straight through — the
 // bug this signature exists to make impossible — does not compile.
-func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, recipient string, message string, mediaPath string, quotedMsgID string, quotedParticipant resolvedParticipant, quotedContent string, mentions []string) (bool, string) {
+func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, recipient string, message string, mediaPath string, quotedMsgID string, quotedParticipant resolvedParticipant, quotedContent string, mentions []string) (bool, string, sentMessage) {
 	if !client.IsConnected() {
-		return false, "Not connected to WhatsApp"
+		return false, "Not connected to WhatsApp", sentMessage{}
 	}
 
 	mentionedJIDs := resolveMentionJIDs(client, mentions)
@@ -1634,7 +1654,7 @@ func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, r
 	if strings.Contains(recipient, "@") {
 		settingsLookupJID, err = types.ParseJID(recipient)
 		if err != nil {
-			return false, fmt.Sprintf("Error parsing JID: %v", err)
+			return false, fmt.Sprintf("Error parsing JID: %v", err), sentMessage{}
 		}
 	} else {
 		settingsLookupJID = types.JID{
@@ -1651,7 +1671,7 @@ func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, r
 
 	recipientJID, err := resolveRecipientJID(client, recipient)
 	if err != nil {
-		return false, err.Error()
+		return false, err.Error(), sentMessage{}
 	}
 
 	msg := &waProto.Message{}
@@ -1661,7 +1681,7 @@ func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, r
 		// Read media file
 		mediaData, err := os.ReadFile(mediaPath)
 		if err != nil {
-			return false, fmt.Sprintf("Error reading media file: %v", err)
+			return false, fmt.Sprintf("Error reading media file: %v", err), sentMessage{}
 		}
 
 		mediaType, mimeType, _ := classifyMediaPath(mediaPath)
@@ -1669,7 +1689,7 @@ func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, r
 		// Upload media to WhatsApp servers
 		resp, err := client.Upload(context.Background(), mediaData, mediaType)
 		if err != nil {
-			return false, fmt.Sprintf("Error uploading media: %v", err)
+			return false, fmt.Sprintf("Error uploading media: %v", err), sentMessage{}
 		}
 
 		fmt.Println("Media uploaded", resp)
@@ -1699,7 +1719,7 @@ func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, r
 					seconds = analyzedSeconds
 					waveform = analyzedWaveform
 				} else {
-					return false, fmt.Sprintf("Failed to analyze Ogg Opus file: %v", err)
+					return false, fmt.Sprintf("Failed to analyze Ogg Opus file: %v", err), sentMessage{}
 				}
 			} else {
 				fmt.Printf("Not an Ogg Opus file: %s\n", mimeType)
@@ -1764,7 +1784,7 @@ func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, r
 	// recipient would silently miss the disappearing-message settings row.
 	settings, err := messageStore.GetChatEphemeralSettings(resolveUserJID(client, settingsLookupJID, types.EmptyJID).String())
 	if err != nil && err != sql.ErrNoRows {
-		return false, fmt.Sprintf("Error loading chat settings: %v", err)
+		return false, fmt.Sprintf("Error loading chat settings: %v", err), sentMessage{}
 	}
 	if err == nil {
 		applyChatEphemeralSettings(msg, settings)
@@ -1774,20 +1794,31 @@ func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, r
 	resp, err := client.SendMessage(context.Background(), recipientJID, msg)
 
 	if err != nil {
-		return false, fmt.Sprintf("Error sending message: %v", err)
+		return false, fmt.Sprintf("Error sending message: %v", err), sentMessage{}
 	}
 
 	// whatsmeow does not re-emit events.Message for messages this client
 	// itself just sent, so without an explicit StoreMessage call here
 	// list_messages / get_last_interaction never see our own outbound
 	// traffic until WhatsApp's multi-device sync echoes them back.
+	// The identity of what was just sent, resolved ONCE and reported to the
+	// caller whether or not the local store is available.
+	//
+	// It is deliberately computed here and not inside the persistence block
+	// below: the caller needs it to correlate a future reply, and that need
+	// does not depend on whether this bridge happens to keep a mirror. The
+	// chat is normalized exactly like the persisted row so the caller sees the
+	// same chat it would read from the mirror — the normalization is the
+	// bridge's own, not an invention: an @lid recipient and its phone JID are
+	// the same chat, and fragmenting them would make a reply unmatchable.
+	sent := sentMessage{ID: resp.ID, ChatJID: resolveUserJID(client, storageJID, types.EmptyJID).String()}
+
 	if messageStore != nil && client.Store != nil && client.Store.ID != nil {
 		// Normalize @lid recipients to phone JID so outbound rows land in
 		// the same chat row as inbound (which handleMessage normalizes via
 		// resolveLIDChat). Otherwise sending to an @lid input would
 		// fragment the chat under a separate jid.
-		persistJID := resolveUserJID(client, storageJID, types.EmptyJID)
-		chatJID := persistJID.String()
+		chatJID := sent.ChatJID
 		// The full JID of this account, and the bare user part derived from it.
 		// Both are stored: `sender` keeps its historical shape, `sender_jid`
 		// keeps the server that makes it usable as a quote attribution.
@@ -1828,7 +1859,14 @@ func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, r
 		}
 	}
 
-	return true, fmt.Sprintf("Message sent to %s", recipient)
+	// A send WhatsApp accepted but could not name is reported as exactly that.
+	// The alternative — filling in a plausible id — would hand the caller a
+	// correlation key that points at nothing.
+	if sent.ID == "" {
+		return true, fmt.Sprintf("Message sent to %s, but its message id is not available", recipient), sentMessage{}
+	}
+
+	return true, fmt.Sprintf("Message sent to %s", recipient), sent
 }
 
 // Extract quoted message info from ContextInfo
@@ -2690,8 +2728,12 @@ func newRESTMux(client *whatsmeow.Client, messageStore *MessageStore, port int, 
 			req.Recipient, len(req.Message), resolvedMediaPath != "")
 
 		// Send the message
-		success, message := sendWhatsAppMessage(client, messageStore, req.Recipient, req.Message, resolvedMediaPath, req.QuotedMessageID, quotedParticipant, req.QuotedContent, req.Mentions)
-		fmt.Printf("← /api/send success=%v status=%q\n", success, message)
+		success, message, sent := sendWhatsAppMessage(client, messageStore, req.Recipient, req.Message, resolvedMediaPath, req.QuotedMessageID, quotedParticipant, req.QuotedContent, req.Mentions)
+		// The identity of the sent message is NOT logged — neither the id nor
+		// the chat. Only whether one is being reported, which is what a reader
+		// of these lines needs to tell "sent and traceable" from "sent and
+		// not".
+		fmt.Printf("← /api/send success=%v status=%q has_id=%v\n", success, message, sent.ID != "")
 		// Set response headers
 		w.Header().Set("Content-Type", "application/json")
 
@@ -2700,10 +2742,15 @@ func newRESTMux(client *whatsmeow.Client, messageStore *MessageStore, port int, 
 			w.WriteHeader(http.StatusInternalServerError)
 		}
 
-		// Send response
+		// Send response. The identity travels only on success and only when
+		// it is actually known; `omitempty` turns "unknown" into an absent
+		// field instead of an empty string that a caller could mistake for a
+		// value.
 		_ = json.NewEncoder(w).Encode(SendMessageResponse{
 			Success: success,
 			Message: message,
+			ID:      sent.ID,
+			ChatJID: sent.ChatJID,
 		})
 	}))
 
