@@ -2581,6 +2581,9 @@ var (
 	currentQRCode string
 )
 
+// capabilitiesBody is the exact, constant response of GET /api/capabilities.
+const capabilitiesBody = `{"sender_jid":true,"send_message_id":true}`
+
 func setCurrentQR(code string) {
 	currentQRMu.Lock()
 	currentQRCode = code
@@ -2625,6 +2628,24 @@ func newRESTMux(client *whatsmeow.Client, messageStore *MessageStore, port int, 
 			w.WriteHeader(http.StatusServiceUnavailable)
 		}
 		_ = json.NewEncoder(w).Encode(status)
+	}))
+
+	// Capabilities endpoint — a fixed declaration of what THIS binary does,
+	// so a consumer can decide before consuming messages whether to enable
+	// a feature that depends on it, instead of inferring it from traffic.
+	//   - sender_jid: the message store persists each sender's full JID in
+	//     messages.sender_jid (ensured at startup).
+	//   - send_message_id: /api/send returns the sent message's id and chat_jid.
+	// The body is a constant: it never carries session state, QR, JIDs,
+	// messages, secrets or configuration. Same auth as /api/health.
+	mux.HandleFunc("/api/capabilities", auth(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		_, _ = w.Write([]byte(capabilitiesBody))
 	}))
 
 	// QR pairing status endpoint — exposes the current QR payload while the
